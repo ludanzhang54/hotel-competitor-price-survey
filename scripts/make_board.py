@@ -225,6 +225,8 @@ def load_optional(data_dir):
             for r in csv.DictReader(f):
                 d = (r.get("date") or "").strip()
                 name = (r.get("event") or "").strip()
+                # event names are user input: escape them so < > " cannot break the page
+                name = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
                 e = (r.get("end_date") or "").strip() or d
                 if not d or not name:
                     continue
