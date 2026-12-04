@@ -1,7 +1,7 @@
 # Connectors
 
 A connector collects prices from one channel and writes an archive file
-(`archive/run_YYYY-MM-DD_HHMMSS.csv`) in the format described in `docs/DATA_FORMAT.md`.
+(`archive/run_YYYY-MM-DD_HHMMSS_ffffff.csv`) in the format described in `docs/DATA_FORMAT.md`.
 The board does not care how the file was made.
 
 | Connector | Channel | Status |

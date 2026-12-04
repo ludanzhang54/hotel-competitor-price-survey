@@ -6,6 +6,10 @@ a calendar and a daily table. It shows data only. It does not write conclusions 
 
 ![board](examples/sample_project/rate_board.png)
 
+## Install the skill
+
+Extract the full ZIP. Copy the folder that contains SKILL.md, scripts/ and docs/ into your tool's skills directory. Keep these files together because the entry point uses paths relative to this folder. For Codex, use the name from the SKILL.md header for the installed folder. You can also open the full extracted project and ask your assistant to follow SKILL.md from that folder.
+
 ## What price is this?
 
 **Each hotel's lowest bookable price for the stay date** (the "from" price a channel shows), under the same search
@@ -22,15 +26,15 @@ included. This repository has a Ctrip collector for exactly this gap. See `docs/
 
 ## What it does
 
-- **Where you stand now**: your median price, the competitor median, the gap, days you are cheapest, days sold out
+- **Where you stand now**: your median price (with the number of days it is based on), days you are cheapest, days sold out
 - **What changed since the previous run**: by hotel, rises, drops, newly sold out, reopened
-- **Position of each hotel**: rank, price range, trend, bar against the others
-- **Price structure**: weekday vs weekend, and by how far ahead the stay date is
+- **Position of each hotel**: rank (by average daily rank; only hotels compared with a rival on the same day are ranked), valid price days, price range, trend, median price
+- **Price structure**: on how many days you are higher or lower than the comp set, weekday vs weekend and by how far ahead the stay date is
 - **Trend chart, calendar and daily table**, ready to print or save as PDF
-- Optional: your occupancy next to the prices, city events marked on the chart, and a collector option to refresh only selected dates (a partial run shows only those dates, so use a separate project folder for a focused board)
+- Optional: your occupancy next to the prices, city events marked on the chart, and a collector option to refresh only selected dates (saved as a partial run: its board shows only those dates, and the next full run is still compared with the previous full run; runs that stopped early are never used as the baseline either). A hand-made CSV with only some dates should be named `.partial.csv`, otherwise the board warns about the days it does not cover
 
-Design choices: one channel per board, median not mean, sold out and no price kept apart, suite-only days kept out of
-the medians, no gap filling, no auto-written conclusions.
+Design choices: one channel per board, median not mean, you compared with the comp set only on the same stay date, sold out and no price kept apart,
+high-price room types kept out of the medians, no gap filling, no auto-written conclusions.
 
 ## Quick start (2 minutes, no account needed)
 
@@ -41,17 +45,23 @@ python scripts/make_board.py --data-dir examples/sample_project
 python scripts/to_pdf.py --data-dir examples/sample_project   # optional PDF
 ```
 
-With your own data: put one CSV per run in `my_project/archive/`, **named `run_<date>_<time>.csv`** (for example `run_2026-11-25_090000.csv`; format in `docs/DATA_FORMAT.md`). Keep `my_project` outside this repository folder, or it may get committed by mistake. Then
+With your own data, put one CSV per run in `my_project/archive/` using the format in `docs/DATA_FORMAT.md`. A name such as `run_2026-11-25_090000.csv` works. The Ctrip collector appends microseconds, for example `run_2026-11-25_090000_123456.csv`. Keep `my_project` outside this repository folder, or it may get committed by mistake. Then run
 
 ```bash
 python scripts/make_board.py --data-dir my_project --home "Your Hotel"
 ```
 
+Use the full hotel name or a unique exact short name from `hotels.csv`. If the name is ambiguous, the command lists candidates so you can choose the right hotel.
+
+`--home` is optional. Without it (and without a saved `home.txt`) the board is an equal-weight scan of all hotels: the your-price sections are left out and the calendar shows each day's median of all hotels.
+
+A few definitions: the gap for one stay date is (your price ÷ that day's comp-set median − 1) × 100. Rank uses each hotel's average daily rank. The optional occupancy column comes from your own `occupancy.csv`; it is not collected and is not the market's occupancy.
+
 ## Where do the prices come from?
 
 **Ctrip (mainland site)** through the built-in collector in `connectors/ctrip/` (author-tested).
 The board reads a simple CSV (`docs/DATA_FORMAT.md`), so you can also import prices from another source yourself,
-but only Ctrip is supported. Use one channel per board and the same search conditions every run.
+but only the Ctrip collector is built in and tested. Use one channel per board and the same search conditions every run.
 Details and the reasons are in `docs/CHANNELS.md`.
 
 **Want another channel, or more than one?** Just say so in your task when you run the skill (for example, "collect Trip.com instead" or "add Agoda"). Your AI assistant can adapt the collector or build the CSV for that channel. The built-in collector is for Ctrip; for other channels, check the site's terms first.
@@ -87,9 +97,17 @@ Read `CONTRIBUTING.md`. Questions and ideas: open an issue.
 - WeChat: Oriental_Horizon
 - WhatsApp: +65 86796635
 - Email: ludanzhang54@gmail.com
-- YouTube (Chinese-language videos and podcast): https://www.youtube.com/@TheHotelBusiness
-- Podcast, English: *The Hotel Business* - https://rss.com/podcasts/the-hotel-business/
-- Podcast, Chinese: *张小姐看酒店生意* ("Hotel Business with Ms. Zhang") - search this name on Xiaoyuzhou, Apple Podcasts, Ximalaya or YouTube
+- Podcast: search 《张小姐看酒店生意》 on each platform
+
+## Known limitations
+
+- A full run cut short without the `.incomplete` suffix cannot be detected; the board shows what it has.
+- Events outside the stay window still leave an empty Events column on the board.
+- A home-hotel day with no price, or a flagged high price, shows a dash in the calendar; the hover text says which.
+- Runs that were cut short with `--dates` or `--probe` always carry the note that high prices could not be checked.
+- Colours and wording follow the rules in `SKILL.md`; a few labels are not repeated in every section.
+- The collector confirms a hotel by checking that the page lists exactly one hotel whose text contains the name, not by hotel id.
+- `ctrip_resolve.py` ignores a `--pick` whose name matches no `--names` entry, and a hotel whose name is only a city plus a generic suffix may get an odd short name (edit `hotels.csv`).
 
 ## Licence
 

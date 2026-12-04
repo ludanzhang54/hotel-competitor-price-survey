@@ -7,9 +7,15 @@ Usage:
   python shot.py board.html --out out.png --height 1000
 """
 import argparse
+import sys
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
+
+if sys.platform == "win32":
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 ap = argparse.ArgumentParser()
 ap.add_argument("html")

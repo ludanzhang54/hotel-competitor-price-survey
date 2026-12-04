@@ -14,7 +14,11 @@ The board shows data only. It never writes conclusions.
 """
 import csv
 import json
+import math
+import re
 import os
+import sys
+from html import escape
 from datetime import date, datetime, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -40,7 +44,6 @@ MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "No
 CAP = None           # optional absolute cap (--cap N): any price above it is a high-price room type. Default: 10000 when the archive currency is CNY (Ctrip), otherwise off
 SUITE_RATIO = 2.5    # multiple of the hotel’s own median above which a price is a high-price room type
 MIN_DAYS = 10        # with fewer normal-price days than this, the relative rule is not applied (only --cap, if set)
-BAR_SPAN = 20        # fixed bar scale: full bar = +/-20%, the same every run so boards can be compared
 
 HOME_COLOR = "#2f6fed"
 COMP_COLORS = ["#e8710a", "#188038", "#c5221f", "#8a3ffc", "#0f9bb5",
@@ -72,7 +75,7 @@ def dy(n):
 
 
 def money(v):
-    return "{:,}".format(int(round(v)))
+    return f"{v:,.2f}".rstrip("0").rstrip(".")
 
 
 def med_of(vals):
@@ -94,41 +97,45 @@ def pct(a, b):
 
 
 def resolve_home(arg, hotels):
-    """Your hotel: command line first, then home.txt. Full or short name both work; if not found, run without one."""
+    """Your hotel: command line first, then home.txt. Use the exact full name or a unique exact short name."""
     want = (arg or "").strip()
     if not want and os.path.exists(HOME_TXT):
         want = open(HOME_TXT, encoding="utf-8").read().strip()
     if not want:
         return None
-    for h in hotels:
-        if h == want:
-            return h
-    for h in hotels:
-        if short(h) == want:
-            return h
-    for h in hotels:
-        if want in h or (short(h) and short(h) in want):
-            return h
-    print("WARNING: hotel '{}' not found; running without a home hotel. Available: {}".format(
-        want, "; ".join(hotels)))
-    return None
+    if want in hotels:
+        return want
+    matches = [h for h in hotels if short(h) == want]
+    if len(matches) == 1:
+        return matches[0]
+    candidates = matches or [h for h in hotels if want.casefold() in h.casefold()
+                             or want.casefold() in short(h).casefold()]
+    raise SystemExit(f"Cannot select home hotel '{want}'. Supply an exact hotel name. "
+                     f"Candidates: {', '.join(candidates or hotels)}")
 
 
-def sparkline(vals, color, lo, hi, w=66, h=22, width=1.8):
-    """Mini trend line. All hotels share one vertical scale (lo/hi passed in) so a column can be compared."""
+def sparkline(vals, offs, color, lo, hi, w=66, h=22, width=1.8):
+    """Mini trend line. All hotels share one vertical scale (lo/hi passed in) so a column can be compared.
+    offs = each stay date as a number of days from the first date: points sit at their real date,
+    and the line is only drawn between consecutive days (a missing day or price breaks it)."""
     pts = [v for v in vals if v is not None]
     if len(pts) < 2 or hi <= lo:
         return '<span class="sp"></span>'
-    n = max(len(vals) - 1, 1)
-    d, pen = "", False
+    span = max(offs[-1] - offs[0], 1)
+    d, pen, last = "", False, None
     for i, v in enumerate(vals):
         if v is None:
             pen = False
             continue
-        x = i / n * w
+        if last is not None and offs[i] - last > 1:
+            pen = False
+        last = offs[i]
+        x = (offs[i] - offs[0]) / span * w
         y = (h - 3) - (v - lo) / (hi - lo) * (h - 6)
         d += ("L" if pen else "M") + "{:.1f},{:.1f} ".format(x, y)
         pen = True
+    if not d.count("L"):
+        return '<span class="sp"></span>'   # no two consecutive days: nothing honest to draw
     return ('<svg class="sp" viewBox="0 0 {} {}" width="{}" height="{}">'
             '<path d="{}" fill="none" stroke="{}" stroke-width="{}" '
             'stroke-linejoin="round" stroke-linecap="round"/></svg>').format(
@@ -136,69 +143,129 @@ def sparkline(vals, color, lo, hi, w=66, h=22, width=1.8):
 
 
 def read_archive(path):
-    """One archive file -> {(hotel, stay_date): (price or None, status)}"""
-    out = {}
-    if not path or not os.path.exists(path):
-        return out
-    with open(path, encoding="utf-8-sig") as f:
-        rd = csv.DictReader(f)
-        miss = [c for c in ("hotel", "stay_date", "price") if c not in (rd.fieldnames or [])]
-        if miss:
-            raise SystemExit("{}: missing column(s) {} (see docs/DATA_FORMAT.md)".format(path, ", ".join(miss)))
-        for n, r in enumerate(rd, 2):
-            v = (r.get("price") or "").strip()
-            for ch in ",¥$€£ ":
-                v = v.replace(ch, "")
+    """Validate a snapshot and return its rows, channel and currency."""
+    rows = {}
+    channels, currencies = set(), set()
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        headers = reader.fieldnames or []
+        missing = [column for column in ("hotel", "stay_date", "price") if column not in headers]
+        if missing:
+            raise SystemExit(f"{path}: missing columns: {', '.join(missing)}")
+        for n, row in enumerate(reader, 2):
+            def value(key):
+                return (row.get(key) or "").strip()
+
+            hotel, stay_date = value("hotel"), value("stay_date")
+            if not hotel:
+                raise SystemExit(f"{path} line {n}: hotel is empty")
             try:
-                price = int(float(v)) if v else None
+                if date.fromisoformat(stay_date).isoformat() != stay_date:
+                    raise ValueError
             except ValueError:
-                raise SystemExit("{} line {}: cannot read price '{}'".format(path, n, r.get("price")))
-            out[(r["hotel"].strip(), r["stay_date"].strip())] = (price, (r.get("status") or "").strip())
-    return out
+                raise SystemExit(f"{path} line {n}: stay_date must be YYYY-MM-DD") from None
+            key = (hotel, stay_date)
+            if key in rows:
+                raise SystemExit(f"{path} line {n}: duplicate hotel and date: {hotel}, {stay_date}")
+            channel, currency = value("channel").casefold(), value("currency").upper()
+            if "channel" in headers and not channel:
+                raise SystemExit(f"{path} line {n}: channel is empty")
+            if "currency" in headers and not re.fullmatch(r"[A-Z]{3}", currency):
+                raise SystemExit(f"{path} line {n}: currency must be a three-letter code")
+            if channel:
+                channels.add(channel)
+            if currency:
+                currencies.add(currency)
+
+            raw = value("price")
+            for ch in ",¥$€£ ":
+                raw = raw.replace(ch, "")
+            try:
+                price = float(raw) if raw else None
+                if price is not None and (not math.isfinite(price) or price <= 0):
+                    raise ValueError
+            except ValueError:
+                raise SystemExit(f"{path} line {n}: price must be a positive finite number") from None
+            status = value("status").lower()
+            if "status" not in headers:
+                status = "ok" if price is not None else "no_price"
+            if status not in ("ok", "soldout", "no_price") or (status == "ok") != (price is not None):
+                raise SystemExit(f"{path} line {n}: 'ok' requires a price; 'soldout' and 'no_price' require a blank price")
+            rows[key] = (price, status)
+
+    if not rows:
+        raise SystemExit(f"{path}: no observations")
+    if len(channels) > 1 or len(currencies) > 1:
+        raise SystemExit(f"{path}: mixed channels or currencies; use one channel and one currency per board")
+    return rows, next(iter(channels), ""), next(iter(currencies), "")
 
 
 def archive_stamp(path):
-    """Collection time of an archive file, as 'YYYY-MM-DD HH:MM'."""
+    """Collection time of an archive file as ('YYYY-MM-DD HH:MM', source). The captured_at column is
+    used when it is a valid time; otherwise the time in a run_YYYY-MM-DD_HHMMSS file name; otherwise
+    ("", "") and everything that depends on the collection date is left out."""
     if not path or not os.path.exists(path):
-        return ""
+        return "", ""
     with open(path, encoding="utf-8-sig") as f:
         first = next(csv.DictReader(f), None)
-    s = ((first or {}).get("captured_at") or "").strip()
-    return s[:16]
+    s = ((first or {}).get("captured_at") or "").strip()[:16]
+    try:
+        datetime.strptime(s, "%Y-%m-%d %H:%M")
+        return s, "column"
+    except ValueError:
+        pass
+    m = re.match(r"run_(\d{4}-\d{2}-\d{2})_(\d{2})(\d{2})", os.path.basename(path))
+    if m:
+        s = "{} {}:{}".format(*m.groups())
+        try:
+            datetime.strptime(s, "%Y-%m-%d %H:%M")
+            return s, "file name"
+        except ValueError:
+            pass
+    return "", ""
 
 
 def archive_files(arch):
     if not os.path.isdir(arch):
         return []
-    return sorted(os.path.join(arch, f) for f in os.listdir(arch)
-                  if f.startswith("run_") and f.endswith(".csv"))
+    names = [f for f in os.listdir(arch) if f.startswith("run_") and f.endswith(".csv")]
+    paths = [os.path.join(arch, f) for f in sorted(names, key=lambda f: f.split(".", 1)[0])]
+    stamps = [archive_stamp(f)[0] for f in paths]
+    if paths and all(stamps):       # order by collection time when every run has one; else by file name
+        paths = [p for _, p in sorted(zip(stamps, paths), key=lambda t: (t[0], os.path.basename(t[1])))]
+    return paths
 
 
-def archive_currency(path):
-    if not path or not os.path.exists(path):
-        return ""
-    with open(path, encoding="utf-8-sig") as f:
-        first = next(csv.DictReader(f), None)
-    return ((first or {}).get("currency") or "").strip()
+def is_partial(path):
+    """A --dates or --probe run (only chosen stay dates)."""
+    return ".partial." in os.path.basename(path)
 
 
-def build_comparison(arch):
+def is_incomplete(path):
+    """A run that stopped early (.incomplete.csv or .partial.incomplete.csv)."""
+    return ".incomplete." in os.path.basename(path)
+
+
+def previous_file(files):
+    """The run before the latest one that can be compared: a finished full run.
+    Partial runs and runs that stopped early are skipped, so a full run is never compared with a few dates."""
+    for f in reversed(files[:-1]):
+        if not is_partial(f) and not is_incomplete(f):
+            return f
+    return None
+
+
+def build_comparison(cur, prev):
     """Latest run vs the previous run -> one row per (hotel, stay_date)."""
-    files = archive_files(arch)
-    if not files:
-        raise SystemExit("No run_*.csv files in " + arch + " (see docs/DATA_FORMAT.md)")
-    cur, prev = read_archive(files[-1]), (read_archive(files[-2]) if len(files) > 1 else {})
     rows = []
-    for (h, d), (price, status) in cur.items():
-        old = prev.get((h, d), (None, ""))[0]
-        r = {"hotel": h, "stay_date": d, "curr": str(price) if price is not None else "",
-             "prev": str(old) if old is not None else "", "status": status,
-             "diff": "", "dir": ""}
-        if price is not None and old is not None:
-            dv = price - old
-            r["diff"] = str(dv)
-            r["dir"] = "up" if dv > 0 else ("down" if dv < 0 else "same")
-        rows.append(r)
+    for (hotel, stay_date), (price, status) in cur.items():
+        old = prev.get((hotel, stay_date), (None, ""))[0]
+        diff = round(price - old, 8) if price is not None and old is not None else None
+        direction = ""
+        if diff is not None:
+            direction = "up" if diff > 0 else "down" if diff < 0 else "same"
+        rows.append({"hotel": hotel, "stay_date": stay_date, "curr": price, "prev": old,
+                     "status": status, "diff": diff, "dir": direction})
     rows.sort(key=lambda r: (r["hotel"], r["stay_date"]))
     return rows
 
@@ -216,17 +283,17 @@ def load_optional(data_dir):
                 d = (r.get("date") or "").strip()
                 v = (r.get("occupancy") or "").strip().rstrip("%").strip()
                 try:
-                    occ[d] = float(v)
+                    x = float(v)
                 except ValueError:
-                    pass
+                    continue
+                if math.isfinite(x) and 0 <= x <= 100:      # nan, inf or values above 100 are ignored
+                    occ[d] = x
     p = os.path.join(data_dir, "events.csv")
     if os.path.exists(p):
         with open(p, encoding="utf-8-sig") as f:
             for r in csv.DictReader(f):
                 d = (r.get("date") or "").strip()
                 name = (r.get("event") or "").strip()
-                # event names are user input: escape them so < > " cannot break the page
-                name = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
                 e = (r.get("end_date") or "").strip() or d
                 if not d or not name:
                     continue
@@ -263,21 +330,63 @@ def gap_text(a, b):
         return ""
     hrs = sec / 3600
     if hrs < 1:
-        return "{:.0f} minutes apart".format(sec / 60)
+        return ("{:.0f} minute{} apart".format(sec / 60, "" if round(sec / 60) == 1 else "s"))
     if hrs < 48:
-        return "{:.0f} hours apart".format(hrs)
+        return ("{:.0f} hour{} apart".format(hrs, "" if round(hrs) == 1 else "s"))
     return "{:.1f} days apart".format(hrs / 24)
 
 
+def high_price_dates(snapshot, cap):
+    """Classify each observation using only prices from its own hotel and run."""
+    by_hotel = {}
+    for (hotel, _), (price, _) in snapshot.items():
+        if price is not None and (cap is None or price <= cap):
+            by_hotel.setdefault(hotel, []).append(price)
+    limits = {hotel: med_of(prices) * SUITE_RATIO for hotel, prices in by_hotel.items()
+              if len(prices) >= MIN_DAYS}
+    return {key for key, (price, _) in snapshot.items()
+            if price is not None and ((cap is not None and price > cap)
+                                      or (key[0] in limits and price > limits[key[0]]))}
+
+
+def few_price_hotels(snapshot, cap):
+    """Hotels with prices, but fewer than MIN_DAYS of them at or under the cap: the relative rule cannot run."""
+    n = {}
+    for (hotel, _), (price, _s) in snapshot.items():
+        if price is not None and (cap is None or price <= cap):
+            n[hotel] = n.get(hotel, 0) + 1
+    return [h for h, c in n.items() if 0 < c < MIN_DAYS]
+
+
+def gap_label(g):
+    """One rule for every "vs comp set" figure: whole percent, no sign when it rounds to 0 (|g| <= 0.5).
+    Returns (text, class). Colours elsewhere use the unrounded value."""
+    if g is None:
+        return "—", "thin"
+    if abs(g) <= 0.5:
+        return "0%", "flat"
+    n = int(abs(g) + 0.5)
+    return ("+{}%" if g > 0 else "−{}%").format(n), ("pos" if g > 0 else "neg")
+
+
 def main(home_arg=None):
-    global CAP
     load_short()
     arch = os.path.join(DATA, "archive")
     files = archive_files(arch)
-    rows = build_comparison(arch)
-    currency = archive_currency(files[-1]) if files else ""
-    if CAP is None and currency.upper() == "CNY":
-        CAP = 10000   # Ctrip boards are in CNY: above 10,000 is always a high-price room type (suites)
+    if not files:
+        raise SystemExit("No run_*.csv files in " + arch + " (see docs/DATA_FORMAT.md)")
+    cur, channel, currency = read_archive(files[-1])
+    prev = {}
+    prev_file = previous_file(files)
+    if prev_file:
+        prev, old_channel, old_currency = read_archive(prev_file)
+        if (channel, currency) != (old_channel, old_currency):
+            raise SystemExit("The latest and previous runs have different or unmatched channel/currency metadata. "
+                             "Correct the CSVs or put the runs in separate projects.")
+    rows = build_comparison(cur, prev)
+    cap = CAP
+    if cap is None and currency == "CNY" and channel == "ctrip":
+        cap = 10000
     occ, events = load_optional(DATA)
 
     # only draw hotels on the watch list, when hotels.csv exists
@@ -286,24 +395,46 @@ def main(home_arg=None):
         with open(HOTELS_CSV, encoding="utf-8-sig") as f:
             watch = [(r.get("hotel") or "").strip() for r in csv.DictReader(f)]
             watch = [x for x in watch if x]
-    all_rows = rows
     if watch:
         rows = [r for r in rows if r["hotel"] in watch]
     if not rows:
         raise SystemExit("None of the hotels in hotels.csv appear in the latest run file. "
                          "Check that the names match the 'hotel' column exactly, or delete hotels.csv.")
-    coverage_warn = ""
-    if len(files) > 1:
-        pv = read_archive(files[-2])
-        cur_h = {r["hotel"] for r in all_rows}
-        cur_d = {r["stay_date"] for r in all_rows}
-        miss_h = sorted({h for h, _ in pv} - cur_h)
-        miss_d = len({d for _, d in pv} - cur_d)
-        if miss_h or miss_d:
-            coverage_warn = ("The latest run covers fewer hotels or dates than the previous one "
-                             "({} hotel(s), {} date(s) missing). It may have stopped early or been a partial refresh. "
-                             "The board shows only what the latest run contains.").format(len(miss_h), miss_d)
-            print("WARNING:", coverage_warn)
+
+    warnings = []
+    if not channel or not currency:
+        warnings.append("A legacy file omits channel or currency. Verify both before interpreting the prices.")
+    if is_incomplete(files[-1]):
+        warnings.append("The latest collection stopped early, so it covers only part of the plan.")
+    if is_partial(files[-1]):
+        warnings.append("This is a partial run (only chosen stay dates), so the board shows only those dates "
+                        "and compares them only with the same dates in the previous full run.")
+    after = files[files.index(prev_file) + 1:-1] if prev_file else files[:-1]
+    if prev_file and any(is_incomplete(f) for f in after):
+        warnings.append("A newer run that stopped early was skipped; "
+                        "the board compares with the last finished full run.")
+
+    # Expected grid = this run's own hotels x stay dates (a window that rolls forward drops old dates
+    # and adds new ones, which is normal and never a warning). Only gaps inside the grid are reported.
+    current_pairs = {(r["hotel"], r["stay_date"]) for r in rows}
+    current_hotels = {h for h, _ in current_pairs}
+    current_dates = sorted({d for _, d in current_pairs})
+    expected_hotels = set(watch) if watch else current_hotels | {h for h, _ in prev}
+    if is_partial(files[-1]):
+        expected_dates = set(current_dates)          # chosen dates only
+    else:
+        a0, a1 = date.fromisoformat(current_dates[0]), date.fromisoformat(current_dates[-1])
+        expected_dates = {(a0 + timedelta(days=k)).isoformat() for k in range((a1 - a0).days + 1)}
+    missing = {(h, d) for h in expected_hotels for d in expected_dates} - current_pairs
+    if missing:
+        warnings.append(f"The latest run has no row for {len(missing)} hotel-date cell(s) of its own "
+                        "hotel and date grid. "
+                        "Missing observations can change summaries and rankings.")
+    no_price_n = sum(1 for r in rows if r["status"] == "no_price")
+    if no_price_n:
+        warnings.append(f"{no_price_n} hotel-date cell(s) have no price (nothing was read). "
+                        "Medians, ranks and counts use only valid prices; each hotel's valid days are shown in the position table.")
+    coverage_warn = " ".join(warnings)
 
     hotels, dates, data = [], [], {}
     for r in rows:
@@ -328,9 +459,8 @@ def main(home_arg=None):
     cidx = {h: COLORS[i] for i, h in enumerate(hotels)}
 
     # --- two runs: timestamps and the previous run cell by cell ---
-    stamp = archive_stamp(files[-1]) if files else ""
-    prev_stamp = archive_stamp(files[-2]) if len(files) > 1 else ""
-    prev = read_archive(files[-2]) if len(files) > 1 else {}
+    stamp, stamp_src = archive_stamp(files[-1])
+    prev_stamp, _src = archive_stamp(prev_file) if prev_file else ("", "")
     d0, d1 = (dates[0], dates[-1]) if dates else ("", "")
 
     # --- raw series ---
@@ -339,36 +469,46 @@ def main(home_arg=None):
         arr = []
         for d in dates:
             r = data.get((h, d))
-            v = r["curr"] if r else ""
-            arr.append(int(v) if v else None)
+            arr.append(r["curr"] if r else None)
         raw[h] = arr
 
-    # --- high-price room type detection (relative rule) ---
-    # A price above SUITE_RATIO times the hotel’s own median is treated as a high-price room type.
-    # Compared with the hotel itself only, never with other hotels on the same day, so one price is always treated the same way.
-    # CAP is an absolute fallback; with fewer than MIN_DAYS normal days the median is unreliable, so only CAP is used.
-    base_med = {h: med_of([v for v in raw[h] if v and (CAP is None or v <= CAP)]) for h in hotels}
-    norm_days = {h: len([v for v in raw[h] if v and (CAP is None or v <= CAP)]) for h in hotels}
-
-    def was_suite(h, v):
-        """Is this price a high-price room type for this hotel? The previous run uses the same rule."""
-        if not v:
-            return False
-        if CAP is not None and v > CAP:
-            return True
-        bm = base_med.get(h)
-        return bool(bm and norm_days.get(h, 0) >= MIN_DAYS and v >= bm * SUITE_RATIO)
-
-    suite = {h: [was_suite(h, raw[h][i]) for i in range(len(dates))] for h in hotels}
+    current_high = high_price_dates(cur, cap)
+    previous_high = high_price_dates(prev, cap)
+    suite = {h: [(h, d) in current_high for d in dates] for h in hotels}
     # normal-price series: high-price days are blanked; charts, medians and ranks use it
     series = {h: [(None if suite[h][i] else raw[h][i]) for i in range(len(dates))]
               for h in hotels}
     suite_n = sum(1 for h in hotels for x in suite[h] if x)
+    def plain(h):
+        """Name for warning text: your own hotel is always just "You"."""
+        return "You" if h == home else short(h)
+
+    def few_text(which, hs):
+        hs = [h for h in hs if h in hotels]
+        if not hs:
+            return ""
+        names = ", ".join(plain(h) for h in hs)
+        if cap is not None:
+            return ("In {} the hotels with fewer than {} prices were checked only against the cap of {}, "
+                    "not the {}x rule, so unusually high prices may remain: {}.".format(
+                        which, MIN_DAYS, money(cap), SUITE_RATIO, names))
+        return ("In {} the hotels with fewer than {} prices could not be checked for unusually high prices "
+                "(the {}x rule needs {} prices; --cap adds a fixed limit): {}.".format(
+                    which, MIN_DAYS, SUITE_RATIO, MIN_DAYS, names))
+
+    for which, snap in (("this run", cur), ("the previous run", prev)):
+        t = few_text(which, few_price_hotels(snap, cap))
+        if t:
+            coverage_warn = (coverage_warn + " " + t).strip()
+    if coverage_warn:
+        print("WARNING:", coverage_warn)
 
     def val(h, d):
         return series[h][dates.index(d)] if d in dates else None
 
     didx = {d: i for i, d in enumerate(dates)}
+    d_ord0 = date.fromisoformat(dates[0]).toordinal()
+    offs = [date.fromisoformat(d).toordinal() - d_ord0 for d in dates]   # real position of each stay date
 
     # --- per day: competitor median (excluding you), each hotel’s median, rank ---
     # One rule for the whole page: the median. A mean is pulled by one extreme price; a median is not.
@@ -379,47 +519,55 @@ def main(home_arg=None):
         i = didx[d]
         vs = {h: series[h][i] for h in hotels if series[h][i]}
         day_n[d] = len(vs)
-        if len(vs) >= 2:
-            day_med[d] = med_of(list(vs.values()))
-            for k, (h, _v) in enumerate(sorted(vs.items(), key=lambda x: x[1]), 1):
-                rank_hist[h].append(k)
+        if vs:
+            day_med[d] = med_of(list(vs.values()))      # median of all hotels with a valid price that day (one is enough)
+        if len(vs) >= 2:                                # ranks need at least two hotels with a price that day
+            for h, v in vs.items():
+                rank_hist[h].append(1 + sum(1 for x in vs.values() if x < v))
         cv = [series[h][i] for h in comps if series[h][i]]
         comp_n[d] = len(cv)
-        if len(cv) >= 2:
+        if cv:
             comp_med[d] = med_of(cv)
         who = [h for h in hotels
                if (data.get((h, d)) or {}).get("status") == "soldout"]
         soldout_n[d] = len(who)
         soldout_who[d] = who
 
+    # A hotel is ranked only on days when at least one other hotel also has a valid price that day.
+    # With no such day it has no rank (shown as "—") and is not counted in the "/N" of the rank column.
     avg_rank = {h: (sum(rank_hist[h]) / len(rank_hist[h]) if rank_hist[h] else None)
                 for h in hotels}
     cheap_days = {h: sum(1 for k in rank_hist[h] if k == 1) for h in hotels}
+    rank_days = {h: len(rank_hist[h]) for h in hotels}
 
-    # --- per hotel: window median, and the median of the other hotels (leave-one-out) ---
-    # Both numbers are on the page; each percentage is simply one divided by the other, so anyone can check it.
+    # --- per hotel: window median ---
+    # There is deliberately no "X% above/below the others over the whole window" figure:
+    # a median across days lands between the weekday and weekend price levels and can point
+    # the wrong way. Position against the comp set is only ever stated per stay date.
     stat = {h: sorted([v for v in series[h] if v]) for h in hotels}
     med = {h: med_of(stat[h]) for h in hotels}
     live = [h for h in hotels if med[h]]
-    N = len(live)
 
-    other_med, lo_pct = {}, {}
-    for h in hotels:
-        dms = []
+    # you vs the comp-set median, per stay date (the same figure as the daily table and the calendar)
+    day_gap = {}
+    if home:
         for d in dates:
-            i = didx[d]
-            others = [series[o][i] for o in hotels if o != h and series[o][i]]
-            if len(others) >= 2:
-                dms.append(med_of(others))
-        other_med[h] = med_of(dms) if dms else None
-        lo_pct[h] = (pct(med[h], other_med[h])
-                     if (med[h] and other_med[h]) else None)
+            hv, cv = series[home][didx[d]], comp_med.get(d)
+            if hv and cv:
+                day_gap[d] = pct(hv, cv)
 
     # --- how often each hotel changed its price ---
+    # One record of valid price pairs feeds both the "What changed" table and the "Moves" column:
+    # both ends need a price, and neither end may be a flagged high price.
+    valid_pair = {}
+    for r in rows:
+        h, d = r["hotel"], r["stay_date"]
+        if r["curr"] and r["prev"] and not suite[h][didx[d]] and (h, d) not in previous_high:
+            valid_pair[(h, d)] = (r["prev"], r["curr"], r["diff"])
+    pair_days = {h: sum(1 for (hh, _d) in valid_pair if hh == h) for h in hotels}
     moved_days, price_steps = {}, {}
     for h in hotels:
-        mv = sum(1 for r in rows if r["hotel"] == h and r.get("dir") in ("up", "down"))
-        moved_days[h] = mv
+        moved_days[h] = sum(1 for (hh, _d), v in valid_pair.items() if hh == h and v[2])
         price_steps[h] = len({v for v in series[h] if v})
 
     # --- sold-out days ---
@@ -429,6 +577,9 @@ def main(home_arg=None):
 
     ok = sum(1 for r in rows if r["curr"])
     soldout_total = sum(1 for r in rows if r.get("status") == "soldout")
+    no_price_total = sum(1 for r in rows if r.get("status") == "no_price")
+    valid_n = sum(1 for h in hotels for v in series[h] if v)       # prices that take part in medians and ranks
+    valid_days = {h: sum(1 for v in series[h] if v) for h in hotels}
 
     # ================= panel 1: where you stand =================
     def tile(big, label, cls=""):
@@ -436,18 +587,13 @@ def main(home_arg=None):
                 '<div class="tl">{}</div></div>').format(cls, big, label)
 
     if home and med[home]:
-        hp = lo_pct[home]
-        gap_cls = "up" if (hp or 0) > 0.5 else ("down" if (hp or 0) < -0.5 else "")
-        gap_big = ("—" if hp is None else
-                   "{:.0f}% above".format(hp) if hp > 0.5 else
-                   ("{:.0f}% below".format(-hp) if hp < -0.5 else "About the same"))
-        cm = other_med[home]
         tiles = (
-            tile(money(med[home]), "Your median price") +
-            tile(money(cm) if cm else "—", "Comp-set median ({} hotel{})".format(len(comps), "" if len(comps) == 1 else "s")) +
-            tile(gap_big, "You vs comp set", gap_cls) +
-            tile("{} / {}".format(dy(cheap_days[home]), dy(sold_days[home])),
-                 "Days you are cheapest / days sold out")
+            tile(money(med[home]), "Your median price, over {} of {} stay dates with a valid price".format(
+                valid_days[home], len(dates))) +
+            tile("{} / {}".format(
+                "{} of {}".format(cheap_days[home], rank_days[home]) if rank_days[home] else "—",
+                dy(sold_days[home])),
+                 "Days you are cheapest (of the days with a rival price) / days sold out")
         )
         homepanel = ('<div class="panel"><h2>Where you stand now'
                      '<span class="h2sub">{} competitor{} · definitions in the footer</span></h2>'
@@ -467,7 +613,7 @@ def main(home_arg=None):
 
     def hlabel(h):
         """Your hotel is labelled simply "You", with no hotel name."""
-        return '<i class="meh">You</i>' if h == home else short(h)
+        return '<i class="meh">You</i>' if h == home else escape(short(h))
 
     newsold, reopen, moves = [], [], []
     for h in hotels:
@@ -479,21 +625,19 @@ def main(home_arg=None):
             now_sold = r.get("status") == "soldout"
             has_now = bool(r["curr"])
             if now_sold and pv:
-                newsold.append((h, d, pv, was_suite(h, pv)))
+                newsold.append((h, d, pv, (h, d) in previous_high))
             elif has_now and ps == "soldout":
-                reopen.append((h, d, int(r["curr"])))
-            diff = r.get("diff", "")
-            if diff not in ("", None) and int(diff) != 0 and r["prev"]:
-                i2 = didx.get(d)
-                # if either end is a high-price room type the difference is meaningless; skip it
-                if (i2 is not None and not suite[h][i2]
-                        and not was_suite(h, int(r["prev"]))):
-                    moves.append((h, d, int(r["prev"]), int(r["curr"]), int(diff)))
+                reopen.append((h, d, r["curr"]))
+            vp = valid_pair.get((h, d))
+            if vp and vp[2]:
+                moves.append((h, d, vp[0], vp[1], vp[2]))
 
     if not prev:
         changepanel = ('<div class="panel"><h2>What changed since the previous run</h2>'
-                       '<div class="note">This is the first run, so there is no previous run to compare.'
-                       'After the next run this panel lists, by hotel, who changed price, who sold out and who reopened.</div></div>\n')
+                       '<div class="note">{} '
+                       'After the next full run this panel lists, by hotel, who changed price, who sold out and who reopened.</div></div>\n').format(
+                           "There is no earlier full run to compare (partial runs and runs that stopped early are skipped)." if len(files) > 1
+                           else "This is the first run, so there is no previous run to compare.")
     else:
         crows = []
         for h in hotels:
@@ -505,7 +649,7 @@ def main(home_arg=None):
 
             def one(m, cls):
                 return ('<b class="{}">{}{}</b><span class="when">{}</span>'.format(
-                    cls, "+" if m[4] > 0 else "-", money(abs(m[4])), dshort(m[1])))
+                    cls, "+" if m[4] > 0 else "−", money(abs(m[4])), dshort(m[1])))
 
             crows.append(
                 '<tr class="{me}"><th>{nm}</th>'
@@ -513,13 +657,16 @@ def main(home_arg=None):
                 '<td>{up}</td><td>{dn}</td>'
                 '<td class="ev">{ns}</td><td class="ev">{ro}</td></tr>'.format(
                     me="me" if h == home else "", nm=hlabel(h),
-                    n=dy(len(mv)) if mv else "—",
+                    n=(dy(len(mv)) if pair_days[h] else "—"),
                     up=one(ups[0], "up") if ups else "—",
                     dn=one(dns[0], "down") if dns else "—",
-                    ns="、".join(dshort(x[1]) for x in ns) if ns else "—",
-                    ro="、".join(dshort(x[1]) for x in ro) if ro else "—"))
+                    ns=", ".join(dshort(x[1]) for x in ns) if ns else "—",
+                    ro=", ".join(dshort(x[1]) for x in ro) if ro else "—"))
 
         g = gap_text(stamp, prev_stamp)
+        prev_note = ""
+        if is_partial(files[-1]):
+            prev_note = " This is a partial run, so only its own stay dates are compared."
         changepanel = (
             '<div class="panel"><h2>What changed since the previous run'
             '<span class="h2sub">by hotel · previous run {}{}</span></h2>'
@@ -528,9 +675,9 @@ def main(home_arg=None):
             '</tr></thead><tbody>{}</tbody></table>'
             '<div class="note">"Changes" = how many stay dates have a different price from the previous run. '
             'The rise and drop columns show the biggest single day; every change is in the small print of the daily table below. '
-            'A change is ignored when either end is only a high-price room type.</div></div>\n').format(
-            pretty_stamp(prev_stamp), " ({})".format(g) if g else "",
-            "".join(crows))
+            'A day only counts when both runs have a price for it and neither price is flagged as unusually high; "—" means no such day.{}</div></div>\n').format(
+            escape(pretty_stamp(prev_stamp)), " ({})".format(g) if g else "",
+            "".join(crows), escape(prev_note))
 
     # ================= panel 4: position of each hotel =================
     allnorm = [v for h in hotels for v in series[h] if v]
@@ -538,133 +685,125 @@ def main(home_arg=None):
     order = sorted(hotels, key=lambda x: (avg_rank[x] if avg_rank[x] else 99,
                                           med[x] if med[x] else 10 ** 9))
     prow = []
-    for i2, h in enumerate(order, 1):
+    # equal average daily ranks share a position
+    ranked = [o for o in live if avg_rank[o] is not None]
+    N = len(ranked)      # only hotels that were compared with a rival on at least one day take part in the rank
+    pos_of = {h: (1 + sum(1 for o in ranked if avg_rank[o] < avg_rank[h]) if avg_rank[h] is not None else None)
+              for h in hotels}
+    for _i, h in enumerate(order, 1):
+        i2 = pos_of[h]
         ishome = (h == home)
         if not med[h]:
+            availability = ("sold out for the whole window" if sold_days[h] == len(dates)
+                            else "no comparable prices in this window")
             prow.append('<div class="prow{}"><span class="rk">—</span>'
                         '<div class="hin"><span class="hname">{}</span>'
-                        '<span class="hsub">sold out for the whole window</span></div>'
-                        '<span class="sp"></span><div class="track"></div>'
-                        '<span class="pv">—</span><span class="pi flat">—</span>'
+                        '<span class="hsub">{}</span></div>'
+                        '<span class="sp"></span>'
+                        '<span class="pv">—</span>'
                         '<span class="mvv">—</span></div>'.format(
-                            " me" if ishome else "", hlabel(h)))
+                            " me" if ishome else "", hlabel(h), availability))
             continue
         vals = stat[h]
-        gp = lo_pct[h]
-        cls = "neg" if (gp or 0) < -0.5 else ("pos" if (gp or 0) > 0.5 else "flat")
-        gap_txt = ("{:.0f}% below".format(-gp) if gp and gp < -0.5 else
-                   ("{:.0f}% above".format(gp) if gp and gp > 0.5 else "")) if gp is not None else "—"
         out_n = sum(1 for x in suite[h] if x)
-        sub = "{} ~ {} · cheapest {}".format(
-            money(vals[0]), money(vals[-1]), dy(cheap_days[h]))
-        dot = ('<i class="hdot" title="{} more days only had a suite or other high-price room type; excluded"></i>'
+        sub = "{} ~ {} · {} valid price day{} · {}".format(
+            money(vals[0]), money(vals[-1]), valid_days[h], "" if valid_days[h] == 1 else "s",
+            "cheapest on {} of {} compared day{}".format(cheap_days[h], rank_days[h], "" if rank_days[h] == 1 else "s")
+            if rank_days[h] else "never compared with a rival on the same day")
+        dot = ('<i class="hdot" title="{} price(s) flagged as unusually high (possibly a suite or other high-price room type); excluded"></i>'
                .format(out_n)) if out_n else ""
-        dev = gp or 0
-        over = abs(dev) > BAR_SPAN
-        bw = max(0.9, min(50.0, abs(dev) / BAR_SPAN * 50))
-        barstyle = ("right:50%;width:{:.1f}%".format(bw) if dev < 0
-                    else "left:50%;width:{:.1f}%".format(bw))
-        spark = sparkline(series[h], cidx[h], sp_lo, sp_hi,
+        spark = sparkline(series[h], offs, cidx[h], sp_lo, sp_hi,
                           width=2.4 if ishome else 1.6)
         prow.append(
-            '<div class="prow{me}"><span class="rk">{i}<em>/{N}</em></span>'
+            '<div class="prow{me}"><span class="rk">{rk}</span>'
             '<div class="hin"><span class="hname">{nm}{dot}</span>'
             '<span class="hsub">{sub}</span></div>'
             '{spark}'
-            '<div class="track"><i class="mid"></i>'
-            '<div class="bar {cls}{ov}" style="{bs}"></div></div>'
             '<span class="pv">{mv}</span>'
-            '<span class="pi {cls}">{gt}</span>'
-            '<span class="mvv">{md} chg · {st} prices</span></div>'.format(
-                me=" me" if ishome else "", i=i2, N=N, nm=hlabel(h), dot=dot,
-                sub=sub, spark=spark, cls=cls, ov=" over" if over else "",
-                bs=barstyle, mv=money(med[h]), gt=gap_txt,
-                md=moved_days[h], st=price_steps[h]))
+            '<span class="mvv">{moves}</span></div>'.format(
+                me=" me" if ishome else "", nm=hlabel(h), dot=dot,
+                rk=("{}<em>/{}</em>".format(i2, N) if i2 else "—"),
+                sub=sub, spark=spark, mv=money(med[h]),
+                moves=("{} of {} chg · {} price{}".format(moved_days[h], pair_days[h], price_steps[h], "" if price_steps[h] == 1 else "s")
+                       if pair_days[h] else "— chg · {} prices".format(price_steps[h]))))
 
+    diffnote = ('The hotels were ranked on different numbers of days ({} to {}), so a rank built on fewer days is weaker. '.format(
+        min(rank_days[h] for h in ranked), max(rank_days[h] for h in ranked))
+        if len({rank_days[h] for h in ranked}) > 1 else "")
     pospanel = (
         '<div class="panel">\n<h2>Position of each hotel'
         '<span class="h2sub">compared day by day, ranked by average daily rank</span></h2>\n'
         '<div class="phead"><span class="rk">Rank</span>'
         '<span class="hin">Hotel · price range</span>'
         '<span class="sp">Trend</span>'
-        '<span class="track">Relative position (centre line = median of the others, full bar = +/-{}%)</span>'
         '<span class="pv">Median price</span>'
-        '<span class="pi">vs the others</span>'
         '<span class="mvv">Moves</span></div>\n'
         '<div class="poslist">\n{}</div>\n'
         '<div class="note">'
-        '"vs the others" = this hotel’s median price divided by the median price of <b>all the other hotels</b>. '
-        'A bar to the left = cheaper, to the right = more expensive; the full bar is fixed at +/-{}%, so today’s board and tomorrow’s can be compared. '
-        'All trend lines share one vertical scale. "Moves" = days changed in this run (chg) · different prices used in the window (prices). '
+        'Rank = position when the hotels are sorted by their average daily rank (each day, 1 = cheapest; equal prices share a rank). '
+        'A hotel is ranked only on days when another hotel also has a valid price; "—" means it was never compared with a rival on the same day and is not counted in the "/N". '
+        '{diffnote}'
+        'All trend lines share one vertical scale; they are drawn at real dates and only between consecutive days. '
+        '"Moves" = days with a different price from the previous run, out of the days that could be compared (chg) · different prices used in the window (prices). '
         '<b>More expensive does not mean worse, and cheaper does not mean better.</b></div>\n'
         '</div>\n'
-    ).format(BAR_SPAN, "\n".join(prow), BAR_SPAN)
+    ).format("\n".join(prow), diffnote=diffnote)
 
     # ================= panel 5: weekday/weekend + days to stay =================
-    def avg_of(vs):
-        """Name kept; the rule is the median, the same across the page."""
-        return med_of([v for v in vs if v])
+    # Counted per stay date against that day's comp-set median, like the daily table.
+    # A ratio of two medians taken across many days can point the wrong way, so it is not used.
+    try:
+        cap_day = date.fromisoformat(stamp[:10])      # "" (collection time unknown) -> None
+    except ValueError:
+        cap_day = None
 
-    wk_rows, wk_stat = [], {}
-    for h in hotels:
-        wd2, we2 = [], []
-        for d in dates:
-            i2 = didx[d]
-            v = series[h][i2]
-            if not v:
-                continue
-            (we2 if date(*map(int, d.split("-"))).weekday() in (4, 5)
-             else wd2).append(v)
-        a, b = avg_of(wd2), avg_of(we2)
-        wk_stat[h] = pct(b, a) if (a and b) else None
+    def lead(d):
+        """Days between the collection date and the stay date (negative = already past)."""
+        return (date.fromisoformat(d) - cap_day).days
 
-    # the table only gives "you vs comp set"; your weekend vs your weekday says nothing about position
-    wk_vs = {}
-    for lab, f in (("Weekdays (Sun-Thu)", lambda d: date(*map(int, d.split("-"))).weekday() not in (4, 5)),
-                   ("Weekend (Fri, Sat)", lambda d: date(*map(int, d.split("-"))).weekday() in (4, 5))):
-        hv = avg_of([series[home][didx[d]] for d in dates if f(d)]) if home else None
-        cv = avg_of([series[c][didx[d]] for c in comps for d in dates if f(d)])
-        g2 = pct(hv, cv) if (hv and cv) else None
-        wk_vs[lab] = (hv, cv, g2)
-        wk_rows.append(
-            '<tr><th>{}</th><td>{}</td><td>{}</td><td class="{}">{}</td></tr>'.format(
-                lab, money(hv) if hv else "—", money(cv) if cv else "—",
-                "pos" if (g2 or 0) > 0.5 else ("neg" if (g2 or 0) < -0.5 else "flat"),
-                ("—" if g2 is None else "{:.0f}% above".format(g2) if g2 > 0.5 else
-                 ("{:.0f}% below".format(-g2) if g2 < -0.5 else "About the same"))))
+    def count_row(lab, ds):
+        gs = [day_gap[d] for d in ds if d in day_gap]
+        up = sum(1 for g in gs if g > 0.5)
+        dn = sum(1 for g in gs if g < -0.5)
+        eq = len(gs) - up - dn
+        return ('<tr><th>{}</th><td class="pos">{}</td><td class="neg">{}</td>'
+                '<td class="flat">{}</td><td>{}</td></tr>').format(
+            lab, up if gs else "—", dn if gs else "—", eq if gs else "—", len(gs))
 
-    bands = [("Next 7 days", 0, 6), ("Days 8 to 14", 7, 13), ("After 14 days", 14, 99)]
-    bd_rows, band_stat = [], {}
-    for nm, a, b in bands:
-        idxs = [i2 for i2 in range(len(dates)) if a <= i2 <= b]
-        if not idxs:
-            continue
-        hv = avg_of([series[home][i2] for i2 in idxs]) if home else None
-        cv = avg_of([series[c][i2] for c in comps for i2 in idxs])
-        gg = pct(hv, cv) if (hv and cv) else None
-        band_stat[nm] = (hv, cv, gg)
-        bd_rows.append(
-            '<tr><th>{}</th><td>{}</td><td>{}</td><td class="{}">{}</td></tr>'.format(
-                nm, money(hv) if hv else "—", money(cv) if cv else "—",
-                "pos" if (gg or 0) > 0.5 else ("neg" if (gg or 0) < -0.5 else "flat"),
-                ("{:.0f}% above".format(gg) if gg and gg > 0.5 else
-                 ("{:.0f}% below".format(-gg) if gg and gg < -0.5 else
-                  ("About the same" if gg is not None else "—")))))
+    def is_weekend(d):
+        return date.fromisoformat(d).weekday() in (4, 5)
 
-    structpanel = (
+    wk_rows = [count_row("Weekdays (Sun-Thu)", [d for d in dates if not is_weekend(d)]),
+               count_row("Weekend (Fri, Sat)", [d for d in dates if is_weekend(d)])]
+    bd_rows = []
+    past_n = 0
+    if cap_day:
+        past_n = sum(1 for d in dates if lead(d) < 0)
+        for nm, a, b in (("Next 7 days", 0, 6), ("Days 8 to 14", 7, 13), ("After 14 days", 14, 10 ** 6)):
+            ds = [d for d in dates if a <= lead(d) <= b]
+            if ds:
+                bd_rows.append(count_row(nm, ds))
+
+    thead5 = ('<thead><tr><th></th><th>You higher</th><th>You lower</th>'
+              '<th>Within 0.5%</th><th>Days compared</th></tr></thead>')
+    structpanel = "" if not home else (
         '<div class="panel"><h2>Price structure'
-        '<span class="h2sub">the same data from two angles</span></h2>'
+        '<span class="h2sub">days you are higher or lower than the comp-set median that day</span></h2>'
         '<div class="two">'
         '<div class="half"><h3>Weekday vs weekend</h3>'
-        '<table class="mini"><thead><tr><th></th><th>You</th>'
-        '<th>Comp set</th><th>You vs comp set</th></tr></thead><tbody>{}</tbody></table>'
-        '<div class="note">This compares you with the comp set within the same period, not your weekend with your own weekday.</div></div>'
+        '<table class="mini">{th}<tbody>{}</tbody></table>'
+        '<div class="note">Each stay date is compared with the comp set on that same date, as in the daily table.{pastnote}</div></div>'
         '<div class="half"><h3>Days until stay</h3>'
-        '<table class="mini"><thead><tr><th></th><th>You</th>'
-        '<th>Comp set</th><th>You vs comp set</th></tr></thead>'
-        '<tbody>{}</tbody></table>'
-        '<div class="note">Prices only. <b>Do not compare sold-out rates across stay dates</b>: the closer a date is to today, the longer it has been on sale, so it sells out more easily, which says nothing about demand.</div></div>'
-        '</div></div>\n').format("".join(wk_rows), "".join(bd_rows))
+        '{bd}'
+        '<div class="note">{basis} Prices only. <b>Do not compare sold-out rates across stay dates</b>: the closer a date is to today, the longer it has been on sale, so it sells out more easily, which says nothing about demand.</div></div>'
+        '</div></div>\n').format("".join(wk_rows), th=thead5,
+                  pastnote=(" This table includes the {} stay date{} before the collection date; Days until stay does not.".format(past_n, "" if past_n == 1 else "s") if past_n else ""),
+                  bd=('<table class="mini">{}<tbody>{}</tbody></table>'.format(thead5, "".join(bd_rows)) if cap_day else ""),
+                  basis=(("Counted from the collection date: the next 7 days are the collection date and the 6 days after it."
+                          + (" {} stay date{} before the collection date {} not counted.".format(
+                              past_n, "" if past_n == 1 else "s", "is" if past_n == 1 else "are") if past_n else ""))
+                         if cap_day else
+                         "Hidden: this run has no valid collection time (captured_at column or run file name), so days until stay cannot be worked out."))
 
     # ================= line chart =================
     vmin, vmax = (min(allnorm), max(allnorm)) if allnorm else (0, 500)
@@ -680,8 +819,10 @@ def main(home_arg=None):
     chart = {
         "hotels": hotels,
         "names": [short(h) for h in hotels],
-        "home": short(home) if home else "",
+        "home": home,
+        "soldout": {h: [cur.get((h, d), (None, None))[1] == "soldout" for d in dates] for h in hotels},
         "dates": dates,
+        "offs": offs,
         "series": series,
         "raw": raw,
         "suite": {h: suite[h] for h in hotels},
@@ -701,7 +842,7 @@ def main(home_arg=None):
     # stronger = bigger gap. Other detail goes in the hover text, not in the cell.
     # Red means you are more expensive than the comp set; it does not mean bad.
     def cal_tone(g, sold):
-        # 5 tiers, zero is the axis, there is no "equal" tier
+        # 5 tiers on the UNROUNDED gap, zero is the axis, there is no "equal" tier
         if sold:
             return "cs"
         if g is None:
@@ -712,7 +853,7 @@ def main(home_arg=None):
             return "w2"
         if g >= 0:
             return "w1"
-        if g > -10:
+        if g >= -10:
             return "k1"
         return "k2"
 
@@ -738,11 +879,13 @@ def main(home_arg=None):
             i4 = didx[key]
             hv = series[home][i4] if home else None
             cv = comp_med.get(key) if home else day_med.get(key)
+            cn4 = comp_n.get(key, 0) if home else day_n.get(key, 0)
             sold = (data.get((home, key)) or {}).get("status") == "soldout" if home else False
             g4 = pct(hv, cv) if (hv and cv) else None
             tip = "; ".join(
-                "{} {}".format(short(h),
-                               money(series[h][i4]) if series[h][i4]
+                "{} {}".format(plain(h),
+                               money(raw[h][i4]) + " (flagged as unusually high)" if suite[h][i4]
+                               else money(series[h][i4]) if series[h][i4]
                                else ("Sold out" if (data.get((h, key)) or {}).get("status") == "soldout"
                                      else "No price"))
                 for h in hotels)
@@ -752,42 +895,56 @@ def main(home_arg=None):
                 tip += " | Your occupancy {:.0f}%".format(occ[key])
             if key in events:
                 tip += " | Event: " + ", ".join(events[key])
-            if sold:
+            if not home:
+                # no home hotel: the cell shows the median of all hotels that day, nothing is compared
+                big = '<span class="cb">{}</span>'.format(money(cv) if cv else "—")
+                sub = '<span class="cv">{} price{}</span>'.format(cn4, "" if cn4 == 1 else "s") if cv else '<span class="cv">—</span>'
+            elif sold:
                 pv4 = (data.get((home, key)) or {}).get("prev") or ""
                 big = '<span class="cb so">Sold out</span>'
-                sub = ('<span class="cv">Sold at {} last run</span>'.format(money(int(pv4)))
-                       if pv4 and not was_suite(home, int(pv4)) else '<span class="cv">—</span>')
+                sub = ('<span class="cv">Price in previous full run {}</span>'.format(money(pv4))
+                       if pv4 and (home, key) not in previous_high else '<span class="cv">—</span>')
             else:
                 big = '<span class="cb">{}</span>'.format(money(hv) if hv else "—")
-                sub = ('<span class="cv">{}{:.0f}% vs comp set</span>'.format(
-                    "+" if g4 > 0 else ("−" if g4 < 0 else ""), abs(g4)) if g4 is not None
-                    else '<span class="cv">—</span>')
+                sub = ('<span class="cv">{} vs comp set</span>'.format(gap_label(g4)[0]) if g4 is not None
+                       else '<span class="cv">—</span>')
             evdot = '<span class="evdot" title="Event"></span>' if key in events else ""
             cs.append('<div class="cc {}" title="{}"><span class="cd">{}{}</span>{}{}</div>'.format(
-                cal_tone(g4, sold), tip.replace('"', "&quot;"), dd, evdot, big, sub))
+                cal_tone(g4, sold) if home else ("cm" if cv else "cna"), escape(tip), dd, evdot, big, sub))
         cal_mon.append(
             '<div class="cmon"><h3>{} {}</h3><div class="cgrid">{}{}</div></div>'.format(
                 MON[mm - 1], yy,
                 "".join('<div class="cwh">{}</div>'.format(x) for x in WEEK), "".join(cs)))
 
-    calpanel = (
-        '<div class="panel"><h2>Calendar'
-        '<span class="h2sub">large figure = your price that day, line below = how far above or below the {}; the cell colour follows that percentage</span></h2>'
-        '<div class="ckey">'
-        '<span><i class="w3"></i>Above by more than 20%</span><span><i class="w2"></i>Above by 10-20%</span>'
-        '<span><i class="w1"></i>Above by 0-10%</span>'
-        '<span><i class="k1"></i>Below by 0-10%</span><span><i class="k2"></i>Below by more than 10%</span>'
-        '<span><i class="cs"></i>You are sold out</span>'
-        '</div>{}'
-        '<div class="note">Hover over a cell to see every hotel’s price that day. '
-        '<b>Red only means you are above the comp set; it does not mean bad.</b></div></div>\n').format(
-        comp_h.lower(), "".join(cal_mon))
+    if home:
+        calpanel = (
+            '<div class="panel"><h2>Calendar'
+            '<span class="h2sub">large figure = your price that day, line below = how far above or below the {}; the cell colour follows that percentage</span></h2>'
+            '<div class="ckey">'
+            '<span><i class="w3"></i>+20% or more</span><span><i class="w2"></i>+10% to under +20%</span>'
+            '<span><i class="w1"></i>0% to under +10%</span>'
+            '<span><i class="k1"></i>below 0% down to −10%</span><span><i class="k2"></i>below −10%</span>'
+            '<span><i class="cs"></i>You are sold out</span>'
+            '</div>{}'
+            '<div class="note">Gap = (your price ÷ comp-set median that day − 1) × 100. Colours use the exact gap, the text is rounded to a whole percent, '
+            'so a gap of −0.4% shows "0%" in a cool colour. '
+            'Hover over a cell to see every hotel’s price that day. '
+            '<b>Red only means you are above the comp set; it does not mean bad.</b></div></div>\n').format(
+            comp_h.lower(), "".join(cal_mon))
+    else:
+        calpanel = (
+            '<div class="panel"><h2>Calendar'
+            '<span class="h2sub">no home hotel is set, so each day shows the median price of all hotels; nothing is compared</span></h2>'
+            '{}'
+            '<div class="note">Hover over a cell to see every hotel’s price that day. '
+            'Set your own hotel (--home) to get a calendar of your price against the comp set.</div></div>\n').format(
+            "".join(cal_mon))
 
     # ================= daily price table =================
     thead = "".join(
         '<th class="{}">{}</th>'.format(
             "homecol" if h == home else "",
-            "You" if h == home else short(h))
+            "You" if h == home else escape(short(h)))
         for h in hotels)
     thead += '<th class="davg-h">{}</th>'.format(comp_h)
     if home:
@@ -810,26 +967,27 @@ def main(home_arg=None):
                 sold = bool(r and r.get("status") == "soldout")
                 tag = "Sold out" if sold else "No price"
                 pv = (r or {}).get("prev") or ""
-                sub = ('<span class="was">previous run {}</span>'.format(money(int(pv)))
-                       if pv else "")
+                if (h, d) in previous_high:
+                    pv = ""      # a flagged high-price quote is never shown as the previous-full-run price
+                sub = ('<span class="was">previous full run {}</span>'.format(money(pv))
+                       if sold and pv else "")
                 cells.append('<td class="miss {}{}">{}{}</td>'.format(
                     "soldout" if sold else "noprice", hc, tag, sub))
                 continue
-            cur = int(r["curr"])
+            cur = r["curr"]
             # Prices are always black; days with only a high-price room left get a grey dotted underline,
             # because they are excluded from medians and the chart and would otherwise be invisible.
             numcls = "num out" if suite[h][i2] else "num"
             diff = r.get("diff", "")
-            pv_raw = r.get("prev") or ""
-            if suite[h][i2] or (pv_raw and was_suite(h, int(pv_raw))):
+            if suite[h][i2] or (h, d) in previous_high:
                 diff = ""     # if either end is a high-price room type the gap is room type, not price: no small print
-            if diff not in ("", None) and int(diff) != 0:
-                dv = int(diff)
+            if diff:
+                dv = diff
                 dhtml = '<span class="d {}">{}{}</span>'.format(
-                    "up" if dv > 0 else "down", "+" if dv > 0 else "-", money(abs(dv)))
+                    "up" if dv > 0 else "down", "+" if dv > 0 else "−", money(abs(dv)))
             else:
                 dhtml = ""
-            ttl = (' title="Only a suite or other high-price room type was left that day; excluded from the median and the chart"'
+            ttl = (' title="Flagged as an unusually high price (possibly a suite or other high-price room type); excluded from the median and the chart"'
                    if suite[h][i2] else '')
             cells.append('<td class="p{}"><span class="{}"{}>{}</span>{}</td>'.format(
                 hc, numcls, ttl, money(cur), dhtml))
@@ -838,7 +996,7 @@ def main(home_arg=None):
         cn = comp_n.get(d, 0) if home else day_n.get(d, 0)
         full = len(comps) if home else len(hotels)
         if ca:
-            mark = ('<i class="cn">{} hotels</i>'.format(cn)) if cn < full else ""
+            mark = ('<i class="cn">{} hotel{}</i>'.format(cn, "" if cn == 1 else "s")) if cn < full else ""
             avgcell = '<td class="davg">{}{}</td>'.format(money(ca), mark)
         else:
             avgcell = '<td class="davg thin">—</td>'
@@ -846,18 +1004,14 @@ def main(home_arg=None):
         if home:
             hv = series[home][i2]
             g = pct(hv, ca) if (hv and ca) else None
-            if g is None:
-                rowcells += '<td class="hgap thin">—</td>'
-            else:
-                rowcells += '<td class="hgap {}">{}{:.0f}%</td>'.format(
-                    "pos" if g > 0.5 else ("neg" if g < -0.5 else "flat"),
-                    "+" if g > 0.5 else ("-" if g < -0.5 else ""), abs(g))
+            gt, gc = gap_label(g)
+            rowcells += '<td class="hgap {}">{}</td>'.format(gc, gt)
         if occ and home:
             rowcells += ('<td class="davg">{:.0f}%</td>'.format(occ[d]) if d in occ
                          else '<td class="davg thin">—</td>')
         if events:
             rowcells += '<td class="evc">{}</td>'.format(
-                "; ".join(events[d]) if d in events else "")
+                escape("; ".join(events[d])) if d in events else "")
         tight = soldout_n.get(d, 0) >= 2
         badge = '<em>{}</em>'.format(w)
         if tight:
@@ -890,8 +1044,8 @@ padding:16px 18px 13px;margin-bottom:16px}
 .note b{color:var(--mute);font-weight:600}
 .empty{color:var(--faint);font-size:var(--f4);padding:4px 0 8px}
 .meh{font-style:normal;color:var(--home);font-weight:600}
-/* your four tiles */
-.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:2px 0}
+/* your tiles */
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin:2px 0}
 .tile{background:#fbfcfd;border:1px solid var(--hair);border-radius:8px;padding:12px 14px}
 .tb{font-size:var(--f1);font-weight:600;line-height:1.3;font-variant-numeric:tabular-nums}
 .tb.up{color:var(--suite)}.tb.down{color:var(--up)}
@@ -913,8 +1067,8 @@ table.mini td.flat{color:var(--faint)}
 table.wide td.c{color:var(--mute)}
 table.wide td.ev{color:var(--mute);font-variant-numeric:normal}
 table.wide b{font-weight:600}
-table.wide b.up{color:var(--up)}
-table.wide b.down{color:var(--down)}
+table.wide b.up{color:var(--suite)}
+table.wide b.down{color:var(--up)}
 .when{color:var(--faint);font-size:var(--f5);margin-left:6px}
 /* dates to watch */
 .cl{list-style:none;margin:0;padding:0}
@@ -940,12 +1094,10 @@ padding:2px 0;font-weight:600}
 .phead{display:flex;align-items:flex-end;gap:14px;padding:0 0 7px;
 border-bottom:1px solid var(--line);font-size:var(--f5);color:var(--faint)}
 .phead .rk{width:40px;text-align:center}
-.phead .hin{width:180px}
+.phead .hin{flex:1}
 .phead .sp{text-align:center}
-.phead .track{background:none;height:auto}
 .phead .pv{width:78px;text-align:right}
-.phead .pi{width:74px;text-align:right}
-.phead .mvv{width:118px;text-align:right}
+.phead .mvv{width:150px;text-align:right}
 .prow{display:flex;align-items:center;gap:14px;padding:9px 0;
 border-bottom:1px solid var(--hair)}
 .prow:last-child{border-bottom:none}
@@ -954,29 +1106,15 @@ border-radius:6px}
 .rk{width:40px;flex:none;font-size:var(--f3);font-weight:600;text-align:center;
 font-variant-numeric:tabular-nums}
 .rk em{font-style:normal;font-size:var(--f5);color:var(--faint);font-weight:400}
-.hin{width:180px;flex:none;display:flex;flex-direction:column;line-height:1.35;
+.hin{flex:1;min-width:180px;display:flex;flex-direction:column;line-height:1.35;
 white-space:nowrap}
 .hname{font-size:var(--f3);font-weight:600}
 .hsub{font-size:var(--f5);color:var(--faint)}
 .hdot{display:inline-block;width:5px;height:5px;border-radius:50%;background:var(--suite);margin-left:6px;vertical-align:2px}
 .sp{width:70px;height:22px;flex:none;display:block}
-.track{flex:1;position:relative;height:14px;border-radius:3px;min-width:120px;
-background:linear-gradient(to right,#f1f7f4 0 50%,#fdf6ec 50% 100%)}
-.bar{position:absolute;top:0;height:14px;border-radius:3px;background:#4e9d74}
-.bar.pos{background:#d8933e}
-.bar.flat{background:#aab2bb}
-.bar.over::after{content:"";position:absolute;top:50%;width:0;height:0;
-border-top:4px solid transparent;border-bottom:4px solid transparent}
-.bar.pos.over::after{right:-5px;transform:translateY(-50%);border-left:5px solid #d8933e}
-.bar.neg.over::after{left:-5px;transform:translateY(-50%);border-right:5px solid #4e9d74}
-.mid{position:absolute;left:50%;top:-4px;height:22px;width:0;
-border-left:1px solid #aab2bb;transform:translateX(-.5px)}
 .pv{width:78px;flex:none;text-align:right;font-size:var(--f3);font-weight:600;
 font-variant-numeric:tabular-nums}
-.pi{width:74px;flex:none;text-align:right;font-size:var(--f3);font-weight:600;
-font-variant-numeric:tabular-nums}
-.pi.neg{color:var(--up)} .pi.pos{color:var(--suite)} .pi.flat{color:var(--faint)}
-.mvv{width:118px;flex:none;text-align:right;font-size:var(--f5);color:var(--faint);
+.mvv{width:150px;flex:none;text-align:right;font-size:var(--f5);color:var(--faint);
 white-space:nowrap;font-variant-numeric:tabular-nums}
 /* structure columns */
 .two{display:grid;grid-template-columns:1fr 1fr;gap:22px}
@@ -1015,6 +1153,7 @@ table.day th.evh,table.day td.evc{text-align:left;white-space:normal;min-width:1
 .k2{background:#c9e4d3}.k2 .cv{color:#1f5c39}
 .cs{background:#f3e3e1}.cs .cv{color:#9a6b66}
 .cna{background:#fafbfc}.cna .cv{color:#b8bcc1}
+.cm{background:#f1f4f8}.cm .cv{color:#7a828c}
 .coff{opacity:.4}
 .ckey{display:flex;gap:12px;flex-wrap:wrap;align-items:center;font-size:var(--f5);
 color:var(--faint);margin-bottom:2px}
@@ -1058,7 +1197,7 @@ th.davg-h{border-left:1px solid var(--line)}
 .num{display:block;line-height:1.35}
 .out{border-bottom:1px dotted #c3c7cc;padding-bottom:1px}
 .d{display:block;font-size:var(--f5);font-weight:400;line-height:1.3}
-.d.up{color:var(--up)} .d.down{color:var(--down)}
+.d.up{color:var(--suite)} .d.down{color:var(--up)}
 /* footer notes */
 .foot{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:16px}
 .fbox{background:#fff;border:1px solid var(--line);border-radius:10px;padding:13px 15px}
@@ -1095,15 +1234,19 @@ margin-right:5px;vertical-align:-1px}
     if prev_stamp:
         g = gap_text(stamp, prev_stamp)
         prevtxt = " · compared with previous run <b>{}</b>{}".format(
-            pretty_stamp(prev_stamp), " ({})".format(g) if g else "")
+            escape(pretty_stamp(prev_stamp)), " ({})".format(g) if g else "")
     html += ('<div class="meta">Collected <b>{}</b>{} · covers <b>{} ~ {}</b>'
-             ' ({} stay date{}, 1 night, 1 room){} · <b>{} price{}</b> · <b>{} sold out</b>'
+             ' ({} stay date{}, 1 night, 1 room){} · <b>{} price{}</b>{} · <b>{} sold out</b>{}'
              '</div>\n').format(
-        stamp, prevtxt, d0, d1, len(dates), "" if len(dates) == 1 else "s",
-        " · prices in <b>{}</b>".format(currency) if currency else "", ok, "" if ok == 1 else "s", soldout_total)
+        escape(stamp) + (" (from file name)" if stamp_src == "file name" else "") if stamp else "unknown",
+        prevtxt, d0, d1, len(dates), "" if len(dates) == 1 else "s",
+        " · prices in <b>{}</b>".format(currency) if currency else "", ok, "" if ok == 1 else "s",
+        " ({} used in medians and ranks; {} flagged as unusually high)".format(valid_n, suite_n) if suite_n else "",
+        soldout_total, " · <b>{} no price</b>".format(no_price_total) if no_price_total else "")
 
     if coverage_warn:
-        html += '<div class="panel" style="border-left:4px solid #c77a1e"><b>Check this run.</b> ' + coverage_warn + '</div>\n'
+        # warning text can contain hotel names from the CSV: always escape it
+        html += '<div class="panel" style="border-left:4px solid #c77a1e"><b>Check this run.</b> ' + escape(coverage_warn) + '</div>\n'
     html += homepanel
     html += changepanel
     html += pospanel
@@ -1114,7 +1257,7 @@ margin-right:5px;vertical-align:-1px}
              '<div class="chartbox"><svg id="chart" viewBox="0 0 1120 400"></svg>\n'
              '<div class="tip" id="tip"></div></div>\n'
              '<div class="note noprint">Hover over any day to list every hotel’s price. '
-             'Click a name in the legend to hide that hotel. {}{}</div>\n</div>\n').format(
+             'Click a name in the legend to hide that hotel. Dates sit at their real position; a line is drawn only between consecutive days, so a missing day leaves a gap. {}{}</div>\n</div>\n').format(
         "Your line is drawn thicker." if home else "",
         " A purple marker at the top = a city event that day." if events else "")
 
@@ -1127,35 +1270,45 @@ margin-right:5px;vertical-align:-1px}
     html += '<div class="bare">{}</div>\n'.format(table_html)
 
     namelist = "; ".join(
-        "{} = {}".format("You" if h == home else short(h), h) for h in hotels)
+        "{} = {}".format("You" if h == home else escape(short(h)), escape(h)) for h in hotels)
+    median_li = ('"{}" = the median of the other hotels\' normal prices that day, you excluded (with an even count, average the two middle prices); the count is shown when it is short, and "—" appears when there is no usable comparison'.format(comp_h)
+                 if home else
+                 '"Median" = the median of all hotels\' normal prices that day, with an even count averaging the two middle prices; one valid price is enough to show it, the count is shown when it is short, and "—" appears only when no hotel has a valid price. Ranks need at least two hotels with a price that day')
     html += ('<div class="foot">'
              '<div class="fbox"><h3>Definitions</h3><ul>'
-             '<li>The whole page uses the <b>median</b>, not the mean (a mean is pulled by one extreme price)</li>'
-             '<li>"{}" = the middle value of the hotels with a normal price that day; the count is shown when it is short, and "—" appears when fewer than 2 hotels have a price</li>'
+             '<li>Price summaries use the <b>median</b>, not the mean (a mean is pulled by one extreme price)</li>'
+             '<li>{median_li}</li>'
              '<li>The number of hotels that can be compared changes every day, so this column read down the page is not a trend</li>'
-             '<li>Every percentage is one number on the page divided by another, so you can check it</li>'
+             '{vs_li}'
+             '<li>Rank uses each hotel\'s average daily rank, not a count of days won.{occ}</li>'
              '<li>Lowest bookable price under the same search conditions every run (1 room, 1 night, 1 adult); dates roll forward</li>'
              '</ul></div>'
              '<div class="fbox"><h3>Price cells</h3><ul>'
              '<li>Normal prices have no background; the small figure below = change from the previous run, '
-             '<b style="color:#2e7d51">+</b> higher, <b style="color:#c4544c">−</b> lower, blank if unchanged</li>'
-             '<li>A figure with a <b>grey dotted underline</b> = only a suite or other high-price room type was left (above {} times that hotel’s own median, '
-             '{}); excluded from the median and the chart</li>'
-             '<li><b style="color:#c4544c">Sold out</b> = no rooms left, with the previous run’s price below; '
+             '<b style="color:#c77a1e">+</b> higher, <b style="color:#2e7d51">−</b> lower (the same colours as the calendar: warm = higher, green = lower). Blank = unchanged, or no comparable previous price (a new stay date, or no valid, unflagged price for that date in the previous full run)</li>'
+             '<li>A figure with a <b>grey dotted underline</b> = flagged as an unusually high price, possibly a suite or other high-price room type (above {} times that hotel’s own median, '
+             '{}); excluded from the median, ranks, changes and the chart. The flag is a rule, not a confirmed room type</li>'
+             '<li><b style="color:#c4544c">Sold out</b> = no rooms left, with the price quoted in the previous full run below (a quote, not a confirmed sale; a newer run that stopped early may have seen a different price); '
              '<b>No price</b> = nothing was read. Neither is ever filled in</li>'
              '<li>A <b style="color:#c77a1e">"N sold out"</b> tag next to a date = two or more hotels sold out that day</li>'
              '</ul></div>'
              '<div class="fbox"><h3>Hotels</h3><ul>'
              '<li>{}</li>'
-             '<li>Add or remove a hotel and every percentage is recalculated</li>'
+             '<li>"Cheapest" counts a day when no hotel was cheaper (a tie counts for each hotel in it)</li>'
+             '{recalc_li}'
              '</ul></div>'
-             '</div>\n').format(comp_h, SUITE_RATIO,
-        "or above {}".format(CAP) if CAP is not None else "applied once there are at least {} normal days".format(MIN_DAYS), namelist)
+             '</div>\n').format(SUITE_RATIO,
+        "or above {}".format(money(cap)) if cap is not None else "applied only to hotels with at least {} prices in the run".format(MIN_DAYS), namelist,
+        median_li=median_li,
+        vs_li=('<li>"You vs comp set" for a day = (your price ÷ that day\'s comp-set median − 1) × 100, rounded to a whole percent (0% when within ±0.5%). '
+               'You are compared with the comp set only on the same stay date; there is no whole-period figure</li>') if home else "",
+        occ=(' "Your occupancy" comes from your own occupancy.csv; it is not collected and is not the market\'s occupancy.' if (home and occ) else ""),
+        recalc_li=('<li>Add or remove a hotel and every comparison with the comp set is recalculated</li>' if home else ""))
 
-    html += '<script>\nconst D = ' + json.dumps(chart, ensure_ascii=False) + ';\n</script>\n'
+    chart_json = json.dumps(chart, ensure_ascii=False).replace("<", "\\u003c")
+    html += '<script type="application/json" id="chart-data">' + chart_json + '</script>\n'
     html += CHART_JS
     html += "</body></html>"
-    html = html.replace("__CNT__", str(len(hotels)))
     open(OUT, "w", encoding="utf-8").write(html)
     print("BOARD", OUT)
     print("HOME", home or "(no home hotel set)")
@@ -1167,12 +1320,19 @@ CHART_JS = r"""<script>
 var MON=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 var W=1120,H=400,padL=52,padR=18,padT=16,padB=42;
 var svg=document.getElementById('chart'),tip=document.getElementById('tip');
+var D=JSON.parse(document.getElementById('chart-data').textContent);
 var H0=D.hotels,NM=D.names,DATES=D.dates,SER=D.series,COL=D.colors,LO=D.lo,HI=D.hi;
 var HOME=D.home;
 var PW=W-padL-padR,PH=H-padT-padB;
-var n=DATES.length,step=n>1?PW/(n-1):PW;
-var hidden={};
-function X(i){return padL+i*step;}
+var n=DATES.length,OFF=D.offs;
+var span=Math.max(OFF[n-1]-OFF[0],1),step=PW/span;   // one day wide; dates sit at their real position
+var hidden=Object.create(null);
+function htmlText(value){
+  var span=document.createElement('span');
+  span.textContent=value;
+  return span.innerHTML;
+}
+function X(i){return padL+(OFF[i]-OFF[0])*step;}
 function Y(v){return padT+PH-((v-LO)/(HI-LO))*PH;}
 var NS='http://www.w3.org/2000/svg';
 function el(t,a){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);return e;}
@@ -1184,12 +1344,14 @@ for(var v=LO;v<=HI;v+=stepv){
   var t=el('text',{x:padL-9,y:y+4,'text-anchor':'end','font-size':11,fill:'#9aa0a6'});
   t.textContent=v.toLocaleString();g.appendChild(t);
 }
+var lastLab=-1e9;
 DATES.forEach(function(d,i){
   var x=X(i),m=+d.split('-')[1],dd=+d.split('-')[2];
   var we=(D.weeks[i]==='Fri'||D.weeks[i]==='Sat');
   if(we){g.appendChild(el('rect',{x:x-step/2,y:padT,width:step,height:PH,fill:'#fafbfd'}));}
   g.appendChild(el('line',{x1:x,y1:padT+PH,x2:x,y2:padT+PH+4,stroke:'#d6dae0'}));
-  if(i%2===0||i===n-1){
+  if(x-lastLab>=34){
+    lastLab=x;
     var t=el('text',{x:x,y:padT+PH+19,'text-anchor':'middle','font-size':10.5,fill:'#7a7f85'});
     t.textContent=m+'/'+dd;g.appendChild(t);
     var w=el('text',{x:x,y:padT+PH+32,'text-anchor':'middle','font-size':9.5,
@@ -1204,9 +1366,11 @@ Object.keys(D.events||{}).forEach(function(k){
 });
 var lines=[];
 H0.forEach(function(h,hi){
-  var arr=SER[h],path='',pen=false,isHome=(NM[hi]===HOME&&HOME);
+  var arr=SER[h],path='',pen=false,isHome=(h===HOME),lastOff=null;
   arr.forEach(function(v,i){
     if(v===null){pen=false;return;}
+    if(lastOff!==null&&OFF[i]-lastOff>1)pen=false;   // a missing day breaks the line
+    lastOff=OFF[i];
     var x=X(i),y=Y(v);
     path+=(pen?'L':'M')+x.toFixed(1)+','+y.toFixed(1)+' ';pen=true;
   });
@@ -1230,8 +1394,9 @@ var vline=el('line',{x1:0,y1:padT,x2:0,y2:padT+PH,stroke:'#9aa0a6','stroke-width
 svg.addEventListener('mousemove',function(ev){
   var box=svg.getBoundingClientRect();
   var px=(ev.clientX-box.left)/box.width*W;
-  var i=Math.round((px-padL)/step);
-  if(i<0||i>=n){tip.style.display='none';vline.setAttribute('opacity',0);return;}
+  var i=0,best=1e9;
+  for(var k=0;k<n;k++){var dist=Math.abs(X(k)-px);if(dist<best){best=dist;i=k;}}
+  if(px<padL-step/2||px>W-padR+step/2){tip.style.display='none';vline.setAttribute('opacity',0);return;}
   var x=X(i);
   vline.setAttribute('x1',x);vline.setAttribute('x2',x);vline.setAttribute('opacity',1);
   var d=DATES[i],m=+d.split('-')[1],dd=+d.split('-')[2];
@@ -1242,12 +1407,12 @@ svg.addEventListener('mousemove',function(ev){
     var val;
     if(v!==null){val='<b>'+v.toLocaleString()+'</b>';}
     else if(su&&rv){val='<b style="color:#b06000">'+rv.toLocaleString()+'</b>'+
-      '<span style="color:#b06000;font-size:11px"> high-price room</span>';}
-    else{val='<b style="color:#b0b4b9">sold out</b>';}
-    var nm=(NM[hi]===HOME&&HOME)?'You':NM[hi];
+      '<span style="color:#b06000;font-size:11px"> flagged high</span>';}
+    else{val='<b style="color:#b0b4b9">'+(D.soldout[h][i]?'Sold out':'No price')+'</b>';}
+    var nm=(h===HOME)?'You':htmlText(NM[hi]);
     html+='<div class="tr"><span><i style="background:'+COL[hi]+'"></i>'+nm+'</span>'+val+'</div>';
   });
-  if(D.events&&D.events[i]){html+='<div class="tr"><span style="color:#7b5ea7">Event</span><b>'+D.events[i]+'</b></div>';}
+  if(D.events&&D.events[i]){html+='<div class="tr"><span style="color:#7b5ea7">Event</span><b>'+htmlText(D.events[i])+'</b></div>';}
   tip.innerHTML=html;tip.style.display='block';
   var left=(x/W)*box.width+12, tw=tip.offsetWidth, bw=box.width;
   if(left+tw>bw-4)left=(x/W)*box.width-tw-12;
@@ -1259,7 +1424,7 @@ var lg=document.getElementById('lgb');
 H0.forEach(function(h,hi){
   var s=document.createElement('span');
   s.innerHTML='<i style="background:'+COL[hi]+'"></i>'+
-    ((NM[hi]===HOME&&HOME)?'<b style="color:#2f6fed">You</b>':NM[hi]);
+    ((h===HOME)?'<b style="color:#2f6fed">You</b>':htmlText(NM[hi]));
   s.onclick=function(){
     hidden[h]=!hidden[h];
     s.className=hidden[h]?'off':'';
@@ -1273,6 +1438,10 @@ H0.forEach(function(h,hi){
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", default=os.getcwd(), help="project folder")

@@ -12,9 +12,15 @@ as sensitive as a password: do not commit it, do not share it. Ctrip may restric
 account that makes many searches in a short time, so consider using a separate account.
 """
 import argparse
+import sys
 import os
 
 from playwright.sync_api import sync_playwright
+
+if sys.platform == "win32":
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--data-dir", default=os.getcwd())

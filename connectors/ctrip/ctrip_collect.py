@@ -12,11 +12,12 @@ Usage:
   python ctrip_collect.py --data-dir my_project --headful       # show the browser, for debugging
 
 Inputs:
-  <data-dir>/ctrip_hotels.csv   columns: hotel,hotel_id,city,city_id   (see ctrip_resolve.py)
+  <data-dir>/ctrip_hotels.csv   columns: hotel,hotel_id,city,city_id,label   (see ctrip_resolve.py)
   <data-dir>/ctrip_state.json   your own login session (see ctrip_login.py). Never commit this file.
 
 Output:
-  <data-dir>/archive/run_YYYY-MM-DD_HHMMSS.csv   columns as in docs/DATA_FORMAT.md
+  <data-dir>/archive/run_<timestamp>.csv   columns as in docs/DATA_FORMAT.md
+  (.partial.csv for --dates/--probe runs, .incomplete.csv if stopped early)
 
 Rules this script follows:
   - Default search only: 1 room, 1 night, 1 adult. Lowest bookable price shown.
@@ -35,7 +36,7 @@ from urllib.parse import quote
 
 from playwright.async_api import async_playwright
 
-FIELDS = ["captured_at", "hotel", "channel", "stay_date", "price", "currency", "status"]
+FIELDS = ["captured_at", "hotel", "channel", "stay_date", "price", "currency", "status", "reason"]
 
 BASE = (
     "https://hotels.ctrip.com/hotels/list?flexType=1&fixedDate=0"
@@ -86,10 +87,15 @@ def load_hotels(data_dir):
                 continue
             if not (r.get("city_id") or "").strip():
                 sys.exit("Hotel '{}' has no city_id; run ctrip_resolve.py again".format(name))
-            out.append({"name": name, "id": (r.get("hotel_id") or "").strip(),
+            out.append({"name": name, "label": (r.get("label") or "").strip() or name,
+                        "id": (r.get("hotel_id") or "").strip(),
                         "city": (r.get("city") or "").strip(), "cid": r["city_id"].strip()})
     if not out:
         sys.exit("The hotel list is empty")
+    labels = [h["label"] for h in out]
+    if len(set(labels)) != len(labels):
+        sys.exit("Two hotels in the list have the same name on the board. Run ctrip_resolve.py again "
+                 "(it adds the city to repeated names) so every hotel has a unique label.")
     return out
 
 
@@ -101,7 +107,7 @@ def build_url(h, ci, co):
 def stay_dates(args):
     if args.dates:
         try:
-            return [date.fromisoformat(x.strip()) for x in args.dates.split(",") if x.strip()]
+            return sorted({date.fromisoformat(x.strip()) for x in args.dates.split(",") if x.strip()})
         except ValueError:
             sys.exit("--dates must look like 2026-12-24,2026-12-31")
     n = 3 if args.probe else args.days
@@ -147,6 +153,9 @@ async def collect(args):
                         except Exception as e:
                             res = {"status": "error", "msg": str(e)[:120]}
                         st = res.get("status")
+                        if st not in ("ok", "soldout", "blocked", "no_price", "not_exact",
+                                      "no_result", "login_page", "error"):
+                            st = "error"
                         print("[{}/{}] {} {} -> {} {}".format(
                             n, total, h["name"], d, st, res.get("price", "")), flush=True)
                         if st == "blocked":
@@ -156,8 +165,8 @@ async def collect(args):
                                   "browser, wait, then run again with fewer hotels or dates.", flush=True)
                             blocked = True
                             break
-                        rows.append({"hotel": h["name"], "stay_date": d.isoformat(),
-                                     "price": res.get("price", ""), "status": st})
+                        rows.append({"hotel": h["label"], "stay_date": d.isoformat(),
+                                     "price": res.get("price", "") if st == "ok" else "", "status": st})
                         # a stale session shows up as a login page or many empty pages in a row
                         bad_streak = bad_streak + 1 if st in ("login_page", "no_result", "error") else 0
                         if st == "login_page" or bad_streak >= 5:
@@ -171,25 +180,34 @@ async def collect(args):
         # also runs on Ctrl-C or a crash, so rows already collected are not lost
         if rows:
             incomplete = blocked or stale or len(rows) < len(hotels) * len(dates)
-            name = "run_{}.csv".format(started.strftime("%Y-%m-%d_%H%M%S"))
+            # --dates and --probe cover only a few stay dates: mark them, so a later full run
+            # is never compared with them as "the previous run"
+            partial = bool(args.dates or args.probe)
+            suffix = (".partial" if partial else "") + (".incomplete" if incomplete else "") + ".csv"
+            name = "run_" + started.strftime("%Y-%m-%d_%H%M%S_%f") + suffix
             out = os.path.join(archive, name)
             stamp = started.strftime("%Y-%m-%d %H:%M:%S")   # run start time, same for every row
-            with open(out, "w", encoding="utf-8-sig", newline="") as f:
+            with open(out, "x", encoding="utf-8-sig", newline="") as f:
                 w = csv.DictWriter(f, fieldnames=FIELDS)
                 w.writeheader()
                 for r in rows:
                     status = {"ok": "ok", "soldout": "soldout"}.get(r["status"], "no_price")
                     w.writerow({"captured_at": stamp, "hotel": r["hotel"], "channel": "Ctrip",
                                 "stay_date": r["stay_date"], "price": r["price"],
-                                "currency": "CNY", "status": status})
+                                "currency": "CNY", "status": status,
+                                "reason": r["status"] if status == "no_price" else ""})
             print("ARCHIVE", out, flush=True)
             if incomplete:
-                print("NOTE: this run is incomplete (stopped early or a chosen subset). The board will "
+                print("NOTE: this run is incomplete (stopped early). The board will "
                       "show only what it contains and will warn you.", flush=True)
     return rows, blocked
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", default=os.getcwd(), help="project folder")
     ap.add_argument("--days", type=int, default=30, help="stay dates from today (default 30)")

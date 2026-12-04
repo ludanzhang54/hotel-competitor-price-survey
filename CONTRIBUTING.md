@@ -29,9 +29,10 @@ Thank you for helping. This project is maintained by Oriental Horizon Hospitalit
 
 ## Board rules
 
-The board shows data only. Please do not add auto-generated conclusions, mean-based figures, or comparisons of sold-out
+The board shows data only. Please do not add auto-generated conclusions, mean-based figures, one whole-period
+"X% above the comp set" figure (compare per stay date instead), or comparisons of sold-out
 rates across different stay dates (a nearer stay date is naturally more likely to be sold out). Every percentage on the
-page must be one number on the page divided by another.
+page must be reproducible from numbers on the page; the definitions are in the footer.
 
 ## Conduct
 

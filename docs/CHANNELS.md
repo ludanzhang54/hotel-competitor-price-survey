@@ -48,11 +48,12 @@ These points come from the author's own runs on the Ctrip mainland hotel list pa
    stale. Log in again; do not keep retrying.
 6. **Record "sold out" and "no price" differently, and never fill gaps.** A sold-out date is a fact.
    A page that opened but showed no price is missing data. Do not copy yesterday's price into either.
-7. **Watch for suite-only days.** Some days only a very expensive room is left and the "lowest price"
+7. **Watch for days with only a high-price room left.** Some days only a very expensive room is left and the "lowest price"
    jumps to several times the normal level. The board flags a price above 2.5 times that hotel's own
-   median as a high-price room type and leaves it out of the medians (this needs at least 10 normal days; you can
-   also set an absolute limit with `--cap`).
-8. **Check the hotel name matches exactly.** If the search returns several hotels, do not guess. Fix the name.
+   median as an unusually high price (possibly a suite or other high-price room type; it is a rule, not a confirmed room type)
+   and leaves it out of the medians, ranks and changes. The 2.5 times rule needs at least 10 prices for that hotel in the run
+   (the board names the hotels that have fewer, for the latest and the previous run); you can also set an absolute limit with `--cap`.
+8. **Check the hotel name matches exactly.** If the search returns several different hotels with that name, do not guess: choose with `--city` or `--pick "name=hotel_id"`. Hotels that share a name get the city added to their name in the archive. The collector accepts a result when the page shows exactly one hotel and its text contains the hotel's name.
 9. **Terms are your responsibility.** Automated collection may be restricted by the platform.
    Read the current terms and decide for yourself.
 
