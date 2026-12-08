@@ -1,3 +1,0 @@
-出错
-2026-12-04 13:47:12
-当前：一审（codex）。电脑上找不到命令 C:\Users\ludan\AppData\Roaming\npm\codex.cmd（还没装，或没加进 PATH）

@@ -5,3 +5,11 @@ __pycache__/
 .DS_Store
 my_project/
 *_hotels.csv.bak
+
+# review workflow files (private)
+ERROR_*
+STATUS.txt
+REVIEW_*
+READY.txt
+AUTHOR.txt
+TYPE.txt
