@@ -77,24 +77,24 @@ the terms of any site you use. The authors give no warranty (see `LICENSE`).
 Pull requests are welcome: fixes when Ctrip changes its page, other connectors, translations, board improvements.
 Read `CONTRIBUTING.md`. Questions and ideas: open an issue.
 
-## About the author
+## About Oriental Horizon Hospitality
 
-**Oriental Horizon Hospitality** helps hotels and the people who run them do better business, in China, Southeast Asia and beyond. The founder has 13 years in hotel revenue management with Hilton, IHG, Accor and Hyatt, and was Director of Revenue at a five-star hotel in Singapore.
+Oriental Horizon Hospitality helps hotels grow their business through practical AI solutions and commercial expertise.
 
-**What we do**
+We support independent hotels, branded properties and hotel groups through four core services:
 
-- **Consulting**: business diagnosis, pricing and distribution for independent and branded hotels
-- **Hands-on coaching**: we work alongside owners and teams until the changes actually work
-- **Training**: practical training open to anyone in hospitality, from owners and hotel teams to students, including how to use AI in daily work
-- **Open source**: free AI skills for hotels, open for anyone to use and adapt
+- **AI Tools & Solutions** — Practical AI tools for sales, marketing, demand intelligence, distribution and commercial performance.
+- **AI Training** — Hands-on training tailored to real hotel business scenarios.
+- **Hands-on Coaching** — Ongoing performance monitoring, AI-powered business reports and implementation support.
+- **Hotel Business Consulting** — Commercial diagnostics, strategy and actionable recommendations.
 
-**Operating track record**: our company took over a four-star hotel in a tier-3 Chinese city and turned an annual loss of about RMB 1.8M into a profit of about RMB 2M the following year. The founder also ran a seaside guesthouse that was the market leader in its local market for five consecutive years.
+We also develop and share free, open-source AI Skills on GitHub to make AI more accessible to hospitality professionals worldwide.
 
 **Free consultation: tell us your situation and we will tell you honestly whether we can help.**
 
 - LinkedIn: https://www.linkedin.com/in/ludan-zhang54/
 - X: https://x.com/HotelAI_Ludan
-- Company website: https://orientalhorizon.com.cn
+- Company website: https://orientalhorizon.com.cn/en/
 - GitHub: https://github.com/ludanzhang54
 - WeChat: Oriental_Horizon
 - WhatsApp: +65 86796635
